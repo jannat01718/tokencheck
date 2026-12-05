@@ -4,6 +4,10 @@ import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.http.SslError
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.View
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -15,8 +19,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -31,21 +38,41 @@ import androidx.compose.ui.viewinterop.AndroidView
 private const val PORTAL_URL = "https://web.bpdbprepaid.gov.bd/en/token-check"
 private const val METER_LENGTH = 12
 
-// পেজ সাদা আসার কারণ খুঁজতে আপাতত false। পেজ ঠিকমতো এলে true করে header/nav লুকানো যাবে।
+// পেজ ঠিকমতো এলে true করে header/nav লুকানো যাবে।
 private const val HIDE_CHROME = false
+
+private val mainHandler = Handler(Looper.getMainLooper())
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { MaterialTheme { App() } }
+
+        // ক্র্যাশ হলে স্ট্যাক ট্রেস সেভ করে রাখে, পরের বার অ্যাপ খুললে স্ক্রিনে দেখায়
+        val prefs = getSharedPreferences("diag", MODE_PRIVATE)
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try {
+                prefs.edit().putString("crash", Log.getStackTraceString(e).take(2500)).commit()
+            } catch (ignored: Throwable) {
+            }
+            previous?.uncaughtException(t, e)
+        }
+        val lastCrash = prefs.getString("crash", null)
+
+        setContent {
+            MaterialTheme {
+                App(lastCrash) { prefs.edit().remove("crash").apply() }
+            }
+        }
     }
 }
 
 @Composable
-fun App() {
+fun App(lastCrash: String?, onClearCrash: () -> Unit) {
     var input by rememberSaveable { mutableStateOf("") }
     var meter by rememberSaveable { mutableStateOf<String?>(null) }
     var key by rememberSaveable { mutableStateOf(0) }
+    var crash by remember { mutableStateOf(lastCrash) }
     val focusManager = LocalFocusManager.current
 
     val submit: () -> Unit = {
@@ -75,6 +102,25 @@ fun App() {
             Spacer(Modifier.width(8.dp))
             Button(enabled = input.length == METER_LENGTH, onClick = submit) { Text("সার্চ") }
         }
+
+        crash?.let { trace ->
+            Column(
+                Modifier
+                    .heightIn(max = 320.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp)
+            ) {
+                Text(
+                    "আগেরবার অ্যাপ ক্র্যাশ করেছিল (নিচের লেখা কপি করে পাঠান):",
+                    color = MaterialTheme.colorScheme.error
+                )
+                SelectionContainer {
+                    Text(trace, style = MaterialTheme.typography.bodySmall)
+                }
+                TextButton(onClick = { crash = null; onClearCrash() }) { Text("মুছুন") }
+            }
+        }
+
         meter?.let { Portal(it, key) }
     }
 }
@@ -137,20 +183,20 @@ fun Portal(meter: String, key: Int) {
         AndroidView(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             factory = { ctx ->
-                WebView(ctx).apply {
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.useWideViewPort = true
-                    settings.loadWithOverviewMode = true
-                    // কিছু সাইট WebView চিনলে ("; wv") ব্লক বা ফাঁকা পেজ দেয়
-                    settings.userAgentString = settings.userAgentString.replace("; wv", "")
+                try {
+                    val wv = WebView(ctx)
+                    wv.settings.javaScriptEnabled = true
+                    wv.settings.domStorageEnabled = true
+                    wv.settings.useWideViewPort = true
+                    wv.settings.loadWithOverviewMode = true
+                    wv.settings.userAgentString = wv.settings.userAgentString.replace("; wv", "")
 
-                    webChromeClient = object : WebChromeClient() {
+                    wv.webChromeClient = object : WebChromeClient() {
                         override fun onProgressChanged(view: WebView, newProgress: Int) {
                             progress = newProgress
                         }
                     }
-                    webViewClient = object : WebViewClient() {
+                    wv.webViewClient = object : WebViewClient() {
                         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                             error = null
                         }
@@ -182,18 +228,24 @@ fun Portal(meter: String, key: Int) {
                             view.evaluateJavascript(buildScript(current), null)
                         }
                     }
-                    webView = this
+                    mainHandler.post { webView = wv }
+                    wv as View
+                } catch (t: Throwable) {
+                    val msg = "WebView তৈরি হয়নি: ${t.javaClass.simpleName}: ${t.message}"
+                    mainHandler.post { error = msg }
+                    View(ctx)
                 }
             },
-            update = { wv ->
-                if (wv.tag != key) {
+            update = { v ->
+                val wv = v as? WebView
+                if (wv != null && wv.tag != key) {
                     wv.tag = key
                     wv.loadUrl(PORTAL_URL)
                 }
             },
-            onRelease = { wv ->
-                webView = null
-                wv.destroy()
+            onRelease = { v ->
+                mainHandler.post { webView = null }
+                (v as? WebView)?.destroy()
             }
         )
     }
