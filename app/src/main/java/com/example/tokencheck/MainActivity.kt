@@ -1,7 +1,14 @@
 package com.example.tokencheck
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.net.http.SslError
 import android.os.Bundle
+import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
@@ -24,6 +31,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 private const val PORTAL_URL = "https://web.bpdbprepaid.gov.bd/en/token-check"
 private const val METER_LENGTH = 12
 
+// পেজ সাদা আসার কারণ খুঁজতে আপাতত false। পেজ ঠিকমতো এলে true করে header/nav লুকানো যাবে।
+private const val HIDE_CHROME = false
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -33,7 +43,6 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun App() {
-    // rememberSaveable: রোটেট করলে বা প্রসেস রিস্টার্টে মান হারাবে না
     var input by rememberSaveable { mutableStateOf("") }
     var meter by rememberSaveable { mutableStateOf<String?>(null) }
     var key by rememberSaveable { mutableStateOf(0) }
@@ -51,7 +60,6 @@ fun App() {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 value = input,
-                // শুধু ইংরেজি ০-৯ (0-9); বাংলা অঙ্ক বা অন্য ইউনিকোড ডিজিট নেবে না
                 onValueChange = { v ->
                     if (v.length <= METER_LENGTH && v.all { it in '0'..'9' }) input = v
                 },
@@ -71,75 +79,122 @@ fun App() {
     }
 }
 
+private fun buildScript(meter: String): String {
+    val hide = if (HIDE_CHROME) {
+        """
+        document.querySelectorAll('header,nav,footer,.navbar').forEach(function(el){
+          if(!el.querySelector('input')){ el.style.display='none'; }
+        });
+        """
+    } else ""
+    return """
+        (function(){
+          if(window.__tcTimer){ clearInterval(window.__tcTimer); }
+          var tries=0;
+          window.__tcTimer=setInterval(function(){
+            $hide
+            var i=document.querySelector('input[placeholder*="12 digit"]');
+            if(i){
+              clearInterval(window.__tcTimer);
+              if(!i.value){
+                var set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
+                set.call(i,'$meter');
+                i.dispatchEvent(new Event('input',{bubbles:true}));
+              }
+            } else if(++tries>30){
+              clearInterval(window.__tcTimer);
+            }
+          },300);
+        })();
+    """.trimIndent()
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun Portal(meter: String, key: Int) {
     val current by rememberUpdatedState(meter)
     var webView by remember { mutableStateOf<WebView?>(null) }
     var canGoBack by remember { mutableStateOf(false) }
+    var progress by remember { mutableStateOf(0) }
+    var error by remember { mutableStateOf<String?>(null) }
 
-    // ব্যাক চাপলে ওয়েবের আগের পেজে যাবে; না থাকলে স্বাভাবিকভাবে অ্যাপ থেকে বের হবে
     BackHandler(enabled = canGoBack) { webView?.goBack() }
 
-    AndroidView(
-        modifier = Modifier.fillMaxSize(),
-        factory = { ctx ->
-            WebView(ctx).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                webViewClient = object : WebViewClient() {
-                    override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
-                        canGoBack = view.canGoBack()
-                    }
-
-                    override fun onPageFinished(view: WebView, url: String?) {
-                        // SPA হলে ফর্ম দেরিতে রেন্ডার হতে পারে, তাই পোলিং করে ইনপুট খোঁজা হয়।
-                        // মিটার নম্বর শুধু অঙ্ক, তাই '$current' ইনজেকশন-নিরাপদ।
-                        view.evaluateJavascript(
-                            """
-                            (function(){
-                              if(!document.getElementById('__tc_style')){
-                                var s=document.createElement('style');
-                                s.id='__tc_style';
-                                s.innerHTML='.__tc_hide{display:none!important}';
-                                document.head.appendChild(s);
-                              }
-                              if(window.__tcTimer){ clearInterval(window.__tcTimer); }
-                              var tries=0;
-                              window.__tcTimer=setInterval(function(){
-                                // যে header/nav/footer-এর ভেতরে input নেই শুধু সেগুলো লুকাও
-                                document.querySelectorAll('header,nav,footer,.navbar').forEach(function(el){
-                                  if(!el.querySelector('input')){ el.classList.add('__tc_hide'); }
-                                });
-                                var i=document.querySelector('input[placeholder*="12 digit"]');
-                                if(i){
-                                  clearInterval(window.__tcTimer);
-                                  if(!i.value){
-                                    var set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
-                                    set.call(i,'$current');
-                                    i.dispatchEvent(new Event('input',{bubbles:true}));
-                                  }
-                                } else if(++tries>30){
-                                  clearInterval(window.__tcTimer);
-                                }
-                              },300);
-                            })();
-                            """.trimIndent(), null
-                        )
-                    }
-                }
-                webView = this
-            }
-        },
-        update = { wv ->
-            if (wv.tag != key) {
-                wv.tag = key
-                wv.loadUrl(PORTAL_URL)
-            }
-        },
-        onRelease = { wv ->
-            webView = null
-            wv.destroy()
+    Column(Modifier.fillMaxSize()) {
+        if (progress in 1..99) {
+            LinearProgressIndicator(
+                progress = { progress / 100f },
+                modifier = Modifier.fillMaxWidth()
+            )
         }
-    )
+        error?.let {
+            Text(
+                it,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+            )
+        }
+        AndroidView(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.useWideViewPort = true
+                    settings.loadWithOverviewMode = true
+                    // কিছু সাইট WebView চিনলে ("; wv") ব্লক বা ফাঁকা পেজ দেয়
+                    settings.userAgentString = settings.userAgentString.replace("; wv", "")
+
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onProgressChanged(view: WebView, newProgress: Int) {
+                            progress = newProgress
+                        }
+                    }
+                    webViewClient = object : WebViewClient() {
+                        override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                            error = null
+                        }
+
+                        override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+                            canGoBack = view.canGoBack()
+                        }
+
+                        override fun onReceivedError(
+                            view: WebView, request: WebResourceRequest, err: WebResourceError
+                        ) {
+                            if (request.isForMainFrame) error = "লোড হয়নি: ${err.description}"
+                        }
+
+                        override fun onReceivedHttpError(
+                            view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse
+                        ) {
+                            if (request.isForMainFrame) error = "সাইট এরর: HTTP ${errorResponse.statusCode}"
+                        }
+
+                        override fun onReceivedSslError(
+                            view: WebView, handler: SslErrorHandler, e: SslError
+                        ) {
+                            handler.cancel()
+                            error = "SSL সার্টিফিকেট সমস্যা, পেজ লোড হয়নি"
+                        }
+
+                        override fun onPageFinished(view: WebView, url: String?) {
+                            view.evaluateJavascript(buildScript(current), null)
+                        }
+                    }
+                    webView = this
+                }
+            },
+            update = { wv ->
+                if (wv.tag != key) {
+                    wv.tag = key
+                    wv.loadUrl(PORTAL_URL)
+                }
+            },
+            onRelease = { wv ->
+                webView = null
+                wv.destroy()
+            }
+        )
+    }
 }
